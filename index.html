@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>DARTS 301 / 501</title>
+
+<!-- PWA -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#000000">
+
+<style>
+/* ===== 基本 ===== */
+body{
+  margin:0;
+  background:radial-gradient(#111,#000);
+  color:#fff;
+  font-family:system-ui,sans-serif;
+  overflow:hidden;
+}
+
+/* ===== モード選択 ===== */
+#modeSelect{
+  display:flex;
+  justify-content:center;
+  gap:12px;
+  padding:8px;
+}
+#modeSelect button{
+  background:#000;
+  color:#0ff;
+  border:1px solid #0ff;
+  padding:6px 16px;
+  font-size:14px;
+}
+
+/* ===== ヘッダー ===== */
+#header{
+  position:sticky;
+  top:0;
+  display:flex;
+  justify-content:space-around;
+  padding:10px;
+  background:rgba(0,0,0,.6);
+  backdrop-filter:blur(4px);
+  z-index:10;
+}
+.player{
+  text-align:center;
+  opacity:.4;
+}
+.player.active{
+  opacity:1;
+  text-shadow:0 0 8px #0ff;
+}
+.player .name{font-size:14px;}
+.player .score{font-size:26px;font-weight:bold;}
+.player .remain{font-size:12px;opacity:.7;}
+
+/* ===== ダーツ台 ===== */
+#cabinet{
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  margin-top:10px;
+}
+.side{
+  width:20px;
+  height:260px;
+  background:linear-gradient(#0ff,transparent);
+  filter:blur(6px);
+  opacity:.6;
+}
+#board{
+  position:relative;
+  width:280px;
+  aspect-ratio:1/1;
+  border-radius:50%;
+  box-shadow:
+    0 0 30px rgba(0,255,255,.4),
+    inset 0 0 20px rgba(0,0,0,.8);
+}
+#board img{
+  width:100%;
+  height:100%;
+  border-radius:50%;
+}
+#darts{
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+}
+.dart{
+  position:absolute;
+  width:32px;
+  transform-origin:center bottom;
+}
+
+/* ===== メッセージ ===== */
+#message{
+  text-align:center;
+  margin-top:10px;
+  font-size:28px;
+}
+#message.win{
+  color:#0ff;
+  text-shadow:0 0 15px #0ff;
+}
+
+/* ===== 再戦・リセット ===== */
+#controls{
+  display:none;
+  justify-content:center;
+  gap:12px;
+  margin-top:8px;
+}
+#controls button{
+  background:#000;
+  color:#fff;
+  border:1px solid #666;
+  padding:8px 16px;
+  font-size:14px;
+}
+
+/* ===== 投擲ゾーン ===== */
+#throwZone{
+  position:fixed;
+  bottom:0;
+  left:0;
+  width:100%;
+  height:35vh;
+  background:linear-gradient(transparent,#000);
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  touch-action:none;
+}
+#dart{
+  width:80px;
+  opacity:.9;
+}
+.hint{
+  position:absolute;
+  bottom:10px;
+  font-size:12px;
+  opacity:.5;
+}
+</style>
+</head>
+
+<body>
+
+<!-- モード選択 -->
+<div id="modeSelect">
+  <button onclick="startGame(301)">301</button>
+  <button onclick="startGame(501)">501</button>
+</div>
+
+<!-- スコア -->
+<div id="header">
+  <div class="player active" id="p1">
+    <div class="name">P1</div>
+    <div class="score">0</div>
+    <div class="remain">残り 0</div>
+  </div>
+  <div class="player" id="p2">
+    <div class="name">P2</div>
+    <div class="score">0</div>
+    <div class="remain">残り 0</div>
+  </div>
+</div>
+
+<!-- ダーツ台 -->
+<div id="cabinet">
+  <div class="side"></div>
+  <div id="board">
+    <img src="dartboard.png">
+    <div id="darts"></div>
+  </div>
+  <div class="side"></div>
+</div>
+
+<div id="message"></div>
+
+<div id="controls">
+  <button onclick="rematch()">再戦</button>
+  <button onclick="resetGame()">リセット</button>
+</div>
+
+<!-- 投擲 -->
+<div id="throwZone">
+  <img id="dart" src="dart.png">
+  <div class="hint">押して → 上にスワイプ</div>
+</div>
+
+<script>
+/* ===== Service Worker 登録 ===== */
+if("serviceWorker" in navigator){
+  navigator.serviceWorker.register("sw.js");
+}
+
+/* ===== 振動 ===== */
+function vib(type){
+  if(!navigator.vibrate) return;
+  const p={
+    hit:20,
+    triple:[20,20,20],
+    bull:[40,60,40],
+    miss:120,
+    burst:[100,50,100],
+    turn:[30,30],
+    win:[50,50,50,50]
+  };
+  navigator.vibrate(p[type]);
+}
+
+/* ===== ゲーム状態 ===== */
+let gameMode=301;
+const players=[{name:"P1",score:0},{name:"P2",score:0}];
+let currentPlayer=0;
+let throwCount=0;
+let roundStartScore=0;
+
+/* ===== 盤面設定 ===== */
+const BULL=10,OUT_BULL=20,TRIPLE_IN=60,TRIPLE_OUT=70,DOUBLE_IN=120,DOUBLE_OUT=140;
+const numbers=[20,1,18,4,13,6,10,15,2,17,3,19,7,16,8,11,14,9,12,5];
+
+/* ===== UI ===== */
+function updateUI(){
+  players.forEach((p,i)=>{
+    const el=document.getElementById("p"+(i+1));
+    el.querySelector(".score").textContent=p.score;
+    el.querySelector(".remain").textContent="残り "+p.score;
+    el.classList.toggle("active",i===currentPlayer);
+  });
+}
+
+/* ===== ダーツ管理 ===== */
+const dartsLayer=document.getElementById("darts");
+function stickDart(x,y,a){
+  const d=document.createElement("img");
+  d.src="dart.png";
+  d.className="dart";
+  d.style.left=x+"px";
+  d.style.top=y+"px";
+  d.style.transform=`translate(-50%,-90%) rotate(${a}rad)`;
+  dartsLayer.appendChild(d);
+}
+function clearDarts(){dartsLayer.innerHTML="";}
+
+/* ===== 得点計算 ===== */
+function calcScore(x,y,cx,cy){
+  const dx=x-cx,dy=cy-y;
+  const d=Math.sqrt(dx*dx+dy*dy);
+  if(d>DOUBLE_OUT) return 0;
+  if(d<BULL) return 50;
+  if(d<OUT_BULL) return 25;
+  let deg=Math.atan2(dx,dy)*180/Math.PI;
+  deg=(deg+360)%360;
+  const num=numbers[Math.floor((deg+9)/18)%20];
+  if(d>TRIPLE_IN&&d<TRIPLE_OUT) return num*3;
+  if(d>DOUBLE_IN&&d<DOUBLE_OUT) return num*2;
+  return num;
+}
+
+/* ===== 投擲 ===== */
+const board=document.getElementById("board");
+const dart=document.getElementById("dart");
+let sx,sy,st;
+
+dart.addEventListener("touchstart",e=>{
+  const t=e.touches[0];
+  sx=t.clientX; sy=t.clientY; st=Date.now();
+  vib("hit");
+});
+
+dart.addEventListener("touchend",e=>{
+  const t=e.changedTouches[0];
+  if(t.clientY<window.innerHeight*0.65) return;
+
+  const dx=(t.clientX-sx)*0.4;
+  const dy=sy-t.clientY;
+  const speed=Math.sqrt(dx*dx+dy*dy)/(Date.now()-st);
+  const power=Math.min(speed*120,DOUBLE_OUT);
+  const angle=Math.atan2(dx,dy)+(Math.random()-.5)*speed*.05;
+
+  const cx=board.clientWidth/2,cy=board.clientHeight/2;
+  const x=cx+Math.sin(angle)*power;
+  const y=cy-Math.cos(angle)*power;
+
+  const hit=calcScore(x,y,cx,cy);
+  stickDart(x,y,angle);
+  handleScore(hit);
+});
+
+/* ===== スコア処理 ===== */
+function handleScore(hit){
+  const p=players[currentPlayer];
+  throwCount++;
+
+  if(hit===0) vib("miss");
+  else if(hit===50) vib("bull");
+  else if(hit>=60) vib("triple");
+  else vib("hit");
+
+  const next=p.score-hit;
+  if(next<0||next===1){
+    p.score=roundStartScore;
+    vib("burst");
+    endTurn(); return;
+  }
+  if(next===0){
+    p.score=0;
+    vib("win");
+    const m=document.getElementById("message");
+    m.textContent=p.name+" WIN";
+    m.classList.add("win");
+    document.getElementById("controls").style.display="flex";
+    return;
+  }
+  p.score=next;
+  if(throwCount>=3) endTurn();
+  updateUI();
+}
+
+function endTurn(){
+  throwCount=0;
+  clearDarts();
+  currentPlayer=currentPlayer?0:1;
+  roundStartScore=players[currentPlayer].score;
+  vib("turn");
+  updateUI();
+}
+
+/* ===== ゲーム制御 ===== */
+function startGame(mode){
+  gameMode=mode;
+  players.forEach(p=>p.score=mode);
+  currentPlayer=0;
+  throwCount=0;
+  roundStartScore=mode;
+  clearDarts();
+  clearMessage();
+  updateUI();
+}
+function rematch(){startGame(gameMode);}
+function resetGame(){
+  players.forEach(p=>p.score=0);
+  clearDarts();
+  clearMessage();
+  updateUI();
+}
+function clearMessage(){
+  const m=document.getElementById("message");
+  m.textContent="";
+  m.classList.remove("win");
+  document.getElementById("controls").style.display="none";
+}
+
+updateUI();
+</script>
+
+</body>
+</html>
